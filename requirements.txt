@@ -1,0 +1,49 @@
+# Age Detection with OpenCV - Complete Requirements
+# Compatible with Python 3.8+ (including Python 3.13)
+
+# ==========================================
+# CORE DEPENDENCIES (Required)
+# ==========================================
+opencv-python>=4.5.0
+numpy>=1.21.0
+onnxruntime>=1.12.0
+
+# ==========================================
+# OPTIONAL DEPENDENCIES
+# ==========================================
+
+# For model creation and conversion (uncomment if needed)
+# onnx>=1.12.0
+# tensorflow>=2.8.0
+# torch>=1.12.0
+
+# For additional image processing and visualization
+# matplotlib>=3.5.0
+# pillow>=8.0.0
+
+# For legacy support (may not work with Python 3.13)
+# dlib>=19.24.0
+# mtcnn>=0.1.1
+
+# ==========================================
+# DEVELOPMENT DEPENDENCIES (Optional)
+# ==========================================
+# pytest>=6.0.0
+# black>=22.0.0
+# flake8>=4.0.0
+
+# ==========================================
+# INSTALLATION INSTRUCTIONS
+# ==========================================
+# 
+# Standard installation:
+#   pip install -r requirements.txt
+#
+# For development with optional dependencies:
+#   pip install opencv-python numpy onnxruntime onnx matplotlib pillow
+#
+# Minimal installation (core only):
+#   pip install opencv-python numpy onnxruntime
+#
+# Note: For Python 3.13, some packages like tensorflow may require nightly builds
+# Use tf-nightly instead of tensorflow if needed
