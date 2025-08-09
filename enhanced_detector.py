@@ -79,13 +79,17 @@ class CPUOptimizedDetector:
     AGE_BINS = ['0-2', '4-6', '8-12', '15-20', '25-32', '38-43', '48-53', '60+']
     GENDER_LABELS = ['Male', 'Female']
     
-    def __init__(self, face_model_path: str = None, age_gender_model_path: str = None):
+    #Add emotion labels
+    EMOTION_LABELS = ['Angry', 'Disgust', 'Fear', 'Happy', 'Sad', 'Surprise', 'Neutral']
+    
+    def __init__(self, face_model_path: Optional[str] = None, age_gender_model_path: Optional[str] = None, emotion_model_path: Optional[str] = None):
         """
         Initialize the detector with model paths.
         
         Args:
             face_model_path: Path to face detection model directory
             age_gender_model_path: Path to age/gender ONNX model
+            emotion_model_path: Path to emotion model (H5 or ONNX)
         """
         self.frame_count = 0
         self.face_trackers = []
@@ -113,6 +117,9 @@ class CPUOptimizedDetector:
         # Initialize age/gender model
         self.age_gender_session = self._load_age_gender_model(age_gender_model_path)
         
+        # Initialize emotion model
+        self.emotion_session = self._load_emotion_model(emotion_model_path)
+        
         # Create CLAHE object for histogram equalization
         self.clahe = cv2.createCLAHE(
             clipLimit=self.enhancement_config['clahe_clip_limit'],
@@ -125,6 +132,7 @@ class CPUOptimizedDetector:
         logger.info(f"Tracking enabled: {self.tracking_enabled}")
         logger.info(f"Enhancement enabled: {self.enhancement_enabled}")
         logger.info(f"Current lighting preset: {self.current_preset}")
+        logger.info(f"Emotion model enabled: {self.emotion_session is not None}")
     
     def _test_tracking_availability(self):
         """
@@ -242,6 +250,65 @@ class CPUOptimizedDetector:
             
         except Exception as e:
             logger.error(f"Failed to load ONNX model {model_path}: {e}")
+            return None
+    
+    def _load_emotion_model(self, model_path: str = None):
+        """
+        Load emotion classification model (H5 or ONNX format).
+        
+        Args:
+            model_path: Path to emotion model file
+            
+        Returns:
+            Loaded emotion model or None if model not available
+        """
+        if model_path is None:
+            # Try to find emotion model in standard locations
+            possible_paths = [
+                "Model/emotion_model.h5",
+                "Model/onnx/emotion_model.onnx",
+                "Model/quantized/emotion_model_int8.onnx",
+                "emotion_model.h5",
+                "emotion_model.onnx"
+            ]
+            
+            for path in possible_paths:
+                if os.path.exists(path):
+                    model_path = path
+                    break
+        
+        if model_path is None or not os.path.exists(model_path):
+            logger.warning("Emotion model not found. Emotion prediction disabled.")
+            logger.info("To enable emotion prediction, place an emotion model at:")
+            logger.info("  Model/emotion_model.h5 (TensorFlow/Keras)")
+            logger.info("  Model/onnx/emotion_model.onnx (ONNX)")
+            return None
+        
+        try:
+            # Check if it's an ONNX model
+            if model_path.endswith('.onnx'):
+                import onnxruntime as ort
+                providers = ['CPUExecutionProvider']
+                session = ort.InferenceSession(model_path, providers=providers)
+                logger.info(f"Loaded ONNX emotion model: {model_path}")
+                return {'type': 'onnx', 'session': session}
+            
+            # Check if it's a TensorFlow/Keras model
+            elif model_path.endswith('.h5'):
+                try:
+                    import tensorflow as tf
+                    model = tf.keras.models.load_model(model_path)
+                    logger.info(f"Loaded TensorFlow emotion model: {model_path}")
+                    return {'type': 'tensorflow', 'model': model}
+                except ImportError:
+                    logger.error("TensorFlow not available for H5 model loading")
+                    return None
+            else:
+                logger.warning(f"Unknown emotion model format: {model_path}")
+                return None
+                
+        except Exception as e:
+            logger.error(f"Failed to load emotion model {model_path}: {e}")
             return None
     
     def _downscale_frame(self, frame: np.ndarray) -> Tuple[np.ndarray, float]:
@@ -636,6 +703,85 @@ class CPUOptimizedDetector:
             logger.error(f"Age/Gender prediction failed: {e}")
             return "Unknown", "Unknown", 0.0
     
+    def _predict_emotion(self, face_roi: np.ndarray) -> Tuple[str, float]:
+        """
+        Predict emotion from face ROI using the loaded emotion model.
+        
+        Args:
+            face_roi: Face region of interest
+            
+        Returns:
+            Tuple of (predicted_emotion, confidence)
+        """
+        if self.emotion_session is None:
+            return "Unknown", 0.0
+        
+        try:
+            if self.emotion_session['type'] == 'tensorflow':
+                # TensorFlow/Keras model preprocessing
+                face_gray = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
+                face_resized = cv2.resize(face_gray, (48, 48), interpolation=cv2.INTER_AREA)
+                
+                if np.sum([face_resized]) != 0:
+                    # Normalize to [0, 1]
+                    face_normalized = face_resized.astype('float') / 255.0
+                    
+                    # Add channel dimension for grayscale
+                    face_expanded = np.expand_dims(face_normalized, axis=-1)
+                    
+                    # Add batch dimension
+                    face_batch = np.expand_dims(face_expanded, axis=0)
+                    
+                    # Run prediction
+                    start_time = time.time()
+                    prediction = self.emotion_session['model'].predict(face_batch, verbose=0)[0]
+                    inference_time = (time.time() - start_time) * 1000
+                    
+                    # Get prediction
+                    emotion_idx = np.argmax(prediction)
+                    confidence = float(np.max(prediction))
+                    
+                    predicted_emotion = self.EMOTION_LABELS[emotion_idx] if emotion_idx < len(self.EMOTION_LABELS) else "Unknown"
+                    
+                    logger.debug(f"Emotion inference time: {inference_time:.1f}ms")
+                    return predicted_emotion, confidence
+                else:
+                    return "Unknown", 0.0
+                    
+            elif self.emotion_session['type'] == 'onnx':
+                # ONNX model preprocessing (assuming RGB input like other models)
+                face_resized = cv2.resize(face_roi, (48, 48))  # Typical emotion model input size
+                face_rgb = cv2.cvtColor(face_resized, cv2.COLOR_BGR2RGB)
+                face_normalized = face_rgb.astype(np.float32) / 255.0
+                
+                # Convert to CHW format and add batch dimension
+                face_chw = np.transpose(face_normalized, (2, 0, 1))
+                face_tensor = np.expand_dims(face_chw, axis=0)
+                
+                # Get input name
+                input_name = self.emotion_session['session'].get_inputs()[0].name
+                
+                # Run inference
+                start_time = time.time()
+                outputs = self.emotion_session['session'].run(None, {input_name: face_tensor})
+                inference_time = (time.time() - start_time) * 1000
+                
+                # Parse output
+                emotion_probs = outputs[0][0]
+                emotion_idx = np.argmax(emotion_probs)
+                confidence = float(np.max(emotion_probs))
+                
+                predicted_emotion = self.EMOTION_LABELS[emotion_idx] if emotion_idx < len(self.EMOTION_LABELS) else "Unknown"
+                
+                logger.debug(f"Emotion inference time: {inference_time:.1f}ms")
+                return predicted_emotion, confidence
+            else:
+                return "Unknown", 0.0
+                
+        except Exception as e:
+            logger.error(f"Emotion prediction failed: {e}")
+            return "Unknown", 0.0
+    
     def process_frame(self, frame: np.ndarray, enhance_for_display: bool = True, 
                      show_performance: bool = True) -> Tuple[np.ndarray, Dict[str, Any]]:
         """
@@ -719,6 +865,9 @@ class CPUOptimizedDetector:
                 # Predict age and gender
                 age, gender, confidence = self._predict_age_gender(face_roi)
                 
+                # Predict emotion
+                emotion, emotion_confidence = self._predict_emotion(face_roi)
+                
                 # Draw bounding box
                 color = (0, 255, 0) if run_detection else (0, 255, 255)  # Green for detection, yellow for tracking
                 cv2.rectangle(processed_frame, (x, y), (x+w, y+h), color, 2)
@@ -727,35 +876,43 @@ class CPUOptimizedDetector:
                 frame_height = processed_frame.shape[0]
                 
                 # Try to place labels above the face, but if too close to top, place below
-                if y > 100:  # If face is far enough from top
+                if y > 120:  # If face is far enough from top (increased for emotion label)
                     label_y = y - 10
-                    label_bg_top = label_y - 45
+                    label_bg_top = label_y - 65  # Increased height for emotion label
                     label_bg_bottom = label_y + 5
                 else:  # If face is too close to top, place labels below
-                    label_y = y + h + 35
-                    label_bg_top = label_y - 35
+                    label_y = y + h + 55  # Increased for emotion label
+                    label_bg_top = label_y - 55  # Increased height for emotion label
                     label_bg_bottom = label_y + 10
                 
                 # Ensure labels don't go off bottom of frame
                 if label_bg_bottom > frame_height - 60:  # Leave space for performance banner
                     label_y = y + h - 10
-                    label_bg_top = label_y - 45
+                    label_bg_top = label_y - 65  # Increased height for emotion label
                     label_bg_bottom = label_y + 5
                 
                 # Draw semi-transparent background for better text visibility
-                label_width = max(200, len(f"Age: {age} | Gender: {gender}") * 8)
+                label_width = max(250, len(f"Emotion: {emotion}") * 8)  # Increased width for emotion
                 overlay = processed_frame.copy()
                 cv2.rectangle(overlay, (x, label_bg_top), (x + label_width, label_bg_bottom), (0, 0, 0), -1)
                 cv2.addWeighted(overlay, 0.7, processed_frame, 0.3, 0, processed_frame)
                 
-                # Draw text with better spacing
-                cv2.putText(processed_frame, f"Age: {age}", (x + 5, label_y - 25),
+                # Draw text with better spacing (now includes emotion)
+                cv2.putText(processed_frame, f"Age: {age}", (x + 5, label_y - 45),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-                cv2.putText(processed_frame, f"Gender: {gender}", (x + 5, label_y - 5),
+                cv2.putText(processed_frame, f"Gender: {gender}", (x + 5, label_y - 25),
                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+                cv2.putText(processed_frame, f"Emotion: {emotion}", (x + 5, label_y - 5),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 150, 0), 2)  # Orange color for emotion
                 
-                if confidence > 0:
-                    cv2.putText(processed_frame, f"Conf: {confidence:.2f}", (x + 5, label_y + 15),
+                if confidence > 0 or emotion_confidence > 0:
+                    conf_text = f"AG:{confidence:.2f}" if confidence > 0 else ""
+                    if emotion_confidence > 0:
+                        if conf_text:
+                            conf_text += f" E:{emotion_confidence:.2f}"
+                        else:
+                            conf_text = f"E:{emotion_confidence:.2f}"
+                    cv2.putText(processed_frame, conf_text, (x + 5, label_y + 15),
                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         
         classification_time = (time.time() - classification_start) * 1000
@@ -795,8 +952,9 @@ class RealTimeProcessor:
     Real-time video processing application using the CPUOptimizedDetector.
     """
     
-    def __init__(self, video_source: int = 0, face_model_path: str = None, 
-                 age_gender_model_path: str = None, modify_camera_settings: bool = False):
+    def __init__(self, video_source: int = 0, face_model_path: Optional[str] = None, 
+                 age_gender_model_path: Optional[str] = None, emotion_model_path: Optional[str] = None, 
+                 modify_camera_settings: bool = False):
         """
         Initialize the real-time processor.
         
@@ -804,9 +962,10 @@ class RealTimeProcessor:
             video_source: Video source (0 for default camera)
             face_model_path: Path to face detection model
             age_gender_model_path: Path to age/gender ONNX model
+            emotion_model_path: Path to emotion model
             modify_camera_settings: Whether to modify camera hardware settings (default: False)
         """
-        self.detector = CPUOptimizedDetector(face_model_path, age_gender_model_path)
+        self.detector = CPUOptimizedDetector(face_model_path, age_gender_model_path, emotion_model_path)
         self.cap = cv2.VideoCapture(video_source)
         self.modify_camera_settings = modify_camera_settings
         
@@ -907,7 +1066,7 @@ class RealTimeProcessor:
                               f"Total={frame_info['total_time']:.1f}ms")
                 
                 # Display frame
-                cv2.imshow("CPU-Optimized Age/Gender Detection - Enhanced for Low Light", processed_frame)
+                cv2.imshow("Enhanced Face Analysis - Age/Gender/Emotion Detection", processed_frame)
                 
                 # Check for quit and controls
                 key = cv2.waitKey(1) & 0xFF
@@ -976,6 +1135,7 @@ def main():
     # You can specify custom model paths here
     face_model_path = "Model"  # Directory containing OpenCV face detector files
     age_gender_model_path = None  # Will auto-detect ONNX model
+    emotion_model_path = None  # Will auto-detect emotion model
     
     if not args.modify_camera:
         logger.info("Running in safe mode - camera settings will NOT be modified")
@@ -989,6 +1149,7 @@ def main():
             video_source=args.camera_id,
             face_model_path=face_model_path,
             age_gender_model_path=age_gender_model_path,
+            emotion_model_path=emotion_model_path,
             modify_camera_settings=args.modify_camera
         )
         processor.run()
