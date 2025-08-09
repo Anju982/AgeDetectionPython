@@ -208,4 +208,15 @@ $RECYCLE.BIN/
 # Windows shortcuts
 *.lnk
 
-# End of https://www.toptal.com/developers/gitignore/api/python,windows,opencv__pycache__/
+# End of https://www.toptal.com/developers/gitignore/api/python,windows,opencv
+
+# Large dataset files
+fer2013.csv
+*.csv
+
+# Model files (optional - you may want to track smaller models)
+# *.h5
+# *.pb
+# *.onnx
+
+__pycache__/
